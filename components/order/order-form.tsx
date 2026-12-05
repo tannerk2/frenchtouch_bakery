@@ -3,14 +3,14 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
-import { X } from 'lucide-react'
-import { toast } from 'sonner'
-import { EMAIL, PHONE_DISPLAY } from '@/components/bakery/social'
+import { CircleAlert, CircleCheck, Mail, X } from 'lucide-react'
+import { EMAIL, PHONE_DISPLAY, PHONE_HREF } from '@/components/bakery/social'
 import { ContentLoading } from '@/components/bakery/content-loading'
 import { OrderNotice } from '@/components/bakery/food-disclaimer'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { saveOrder, reportEmail, type OrderInput, type OrderLineRecord } from '@/lib/orders-api'
 import { cn } from '@/lib/utils'
 import { useOrder, useOrderLines, type OrderLine } from './order-provider'
 import { QuantityStepper } from './quantity-stepper'
@@ -58,10 +58,44 @@ function describeLine({ item, quantity, flavors, option }: OrderLine) {
     : `${quantity} × ${name} (${item.price})`
 }
 
+function toLineRecord({ item, quantity, flavors, option }: OrderLine): OrderLineRecord {
+  const chosen = flavors.filter((flavor) => flavor.quantity > 0)
+  return {
+    item: item.name,
+    option,
+    price: item.price,
+    quantity: chosen.length ? chosen.reduce((sum, flavor) => sum + flavor.quantity, 0) : quantity,
+    flavors: chosen,
+  }
+}
+
+// The whole order as plain text, for the "Email my order" fallback.
+function orderEmailLink({ order, summary }: Omit<SentOrder, 'id'>) {
+  const body = [
+    'Bonjour Agathe, the order form on the website didn’t work, so here is my order request:',
+    '',
+    ...(summary.length ? summary : ['(see notes)']),
+    '',
+    `Desired pickup date: ${order.pickupDate ? formatDay(order.pickupDate, true) : ''}`,
+    `Name: ${order.name}`,
+    `Email: ${order.email}`,
+    ...(order.phone ? [`Phone: ${order.phone}`] : []),
+    ...(order.notes ? ['', `Notes: ${order.notes}`] : []),
+  ].join('\n')
+  const subject = `Order request from ${order.name || 'the website'}`
+  return `mailto:${EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`
+}
+
+type SentOrder = { id: string | null; order: OrderInput; summary: string[] }
+
 export function OrderForm() {
-  const order = useOrder()
+  const { clear } = useOrder()
   const lines = useOrderLines()
   const [submitting, setSubmitting] = useState(false)
+  // What was sent, shown in place of the form until the visitor starts a new order.
+  const [sent, setSent] = useState<SentOrder | null>(null)
+  // Set when neither the save nor the email worked: the order stays on the page with a way to email it.
+  const [failure, setFailure] = useState<Omit<SentOrder, 'id'> | null>(null)
   // Flavor errors only show after a send attempt, not while the visitor is still choosing.
   const [showFlavorErrors, setShowFlavorErrors] = useState(false)
   // Set after mount: the page is pre-built, so a date computed during the build would be stale.
@@ -86,42 +120,70 @@ export function OrderForm() {
     if (!dateInput.reportValidity()) return
     const fields = new FormData(form)
     const field = (name: string) => String(fields.get(name) ?? '').trim()
-    const name = field('name')
-    const pickupDate = field('pickupDate')
-
-    // Built in the order Agathe should read it.
-    const data = new FormData()
-    data.append('access_key', WEB3FORMS_KEY ?? '')
-    data.append('subject', `New order request from ${name || 'the website'}`)
-    data.append('from_name', 'French Touch Bakery website')
-    if (fields.get('botcheck')) data.append('botcheck', 'on')
-    data.append('name', name)
-    data.append('email', field('email'))
-    data.append('Order', lines?.length ? lines.map(describeLine).join('\n') : 'Nothing picked from the menu (see notes)')
-    data.append('Desired pickup date', pickupDate ? formatDay(pickupDate, true) : '')
-    data.append('Phone', field('phone'))
-    data.append('Notes', field('notes'))
+    const order: OrderInput = {
+      name: field('name'),
+      email: field('email'),
+      phone: field('phone'),
+      pickupDate: field('pickupDate'),
+      notes: field('notes'),
+      lines: (lines ?? []).map(toLineRecord),
+    }
+    const summary = lines?.length ? lines.map(describeLine) : []
+    const botcheck = Boolean(fields.get('botcheck'))
 
     setSubmitting(true)
+    setFailure(null)
+
+    // 1. Save the order, so it is never lost even if the email doesn't arrive (Agathe sees it in the admin).
+    let saved: { id: string; ref: string } | null = null
+    try {
+      saved = await saveOrder({ ...order, botcheck })
+    } catch (error) {
+      console.error('Saving the order failed:', error)
+    }
+
+    // 2. Email it to Agathe through Web3Forms, built in the order she should read it. The subject must keep
+    // starting with "New order request from": her Gmail filter keeps these out of spam by that subject.
+    const data = new FormData()
+    data.append('access_key', WEB3FORMS_KEY ?? '')
+    data.append('subject', `New order request from ${order.name || 'the website'}${saved ? ` (${saved.id})` : ''}`)
+    data.append('from_name', 'French Touch Bakery website')
+    if (botcheck) data.append('botcheck', 'on')
+    data.append('Order number', saved ? saved.id : 'Not saved in the admin. This email is the only copy of this order.')
+    data.append('name', order.name)
+    data.append('email', order.email)
+    data.append('Order', summary.length ? summary.join('\n') : 'Nothing picked from the menu (see notes)')
+    data.append('Desired pickup date', order.pickupDate ? formatDay(order.pickupDate, true) : '')
+    data.append('Phone', order.phone)
+    data.append('Notes', order.notes)
+
+    let emailed = false
+    let emailError = ''
     try {
       if (!WEB3FORMS_KEY) throw new Error('NEXT_PUBLIC_WEB3FORMS_KEY is not set')
       const response = await fetch('https://api.web3forms.com/submit', { method: 'POST', body: data })
-      const result = await response.json()
-      if (!result.success) throw new Error(result.message ?? result.body?.message ?? `HTTP ${response.status}`)
-      form.reset()
-      order.clear()
-      toast.success(`Merci${name ? `, ${name.split(' ')[0]}` : ''}!`, {
-        description: 'Your order request has been sent. Agathe will confirm it with you within a day or two.',
-      })
+      const result = await response.json().catch(() => null)
+      if (!result?.success) throw new Error(result?.message ?? result?.body?.message ?? `HTTP ${response.status}`)
+      emailed = true
     } catch (error) {
-      console.error('Order form submission failed:', error)
-      toast.error('Sorry, your order didn’t go through.', {
-        description: `Please call or text ${PHONE_DISPLAY}, or email ${EMAIL}.`,
-      })
-    } finally {
-      setSubmitting(false)
+      emailError = error instanceof Error ? error.message : String(error)
+      console.error('Emailing the order failed:', error)
+    }
+    // A saved order whose email failed alerts the site owner, who can let Agathe know.
+    if (saved) reportEmail(saved.ref, emailed, emailError)
+
+    setSubmitting(false)
+    if (saved || emailed) {
+      form.reset()
+      clear()
+      setSent({ id: saved?.id ?? null, order, summary })
+      window.scrollTo({ top: 0 })
+    } else {
+      setFailure({ order, summary })
     }
   }
+
+  if (sent) return <OrderSent sent={sent} onNewOrder={() => setSent(null)} />
 
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-8 rounded-3xl border border-border bg-card p-6 md:p-8">
@@ -211,12 +273,13 @@ export function OrderForm() {
       <div className="flex flex-col gap-3">
         {/* Shown right before sending so every customer sees it at the point of sale. */}
         <OrderNotice className="text-foreground" />
+        {failure ? <OrderFailed failure={failure} /> : null}
         <button
           type="submit"
           disabled={submitting}
           className="inline-flex h-12 items-center justify-center rounded-full bg-primary px-8 text-lg font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-60"
         >
-          {submitting ? 'Sending…' : 'Send my order request'}
+          {submitting ? 'Sending…' : failure ? 'Try sending again' : 'Send my order request'}
         </button>
         <p className="text-center text-sm text-muted-foreground">
           Nothing is charged online. Agathe will confirm your order, total and pickup time by email or text.
@@ -347,5 +410,105 @@ function OrderLineRow({ line, showErrors }: { line: OrderLine; showErrors: boole
         ) : null}
       </div>
     </li>
+  )
+}
+
+// Shown in place of the form once the order is saved or emailed. It stays until the visitor starts a new
+// order, so they can read their order number and what they asked for (or take a screenshot).
+function OrderSent({ sent, onNewOrder }: { sent: SentOrder; onNewOrder: () => void }) {
+  const { id, order, summary } = sent
+  const firstName = order.name.split(' ')[0]
+  return (
+    <section
+      aria-labelledby="order-sent-title"
+      className="flex flex-col gap-6 rounded-3xl border border-border bg-card p-6 md:p-8"
+    >
+      <div className="flex flex-col gap-2">
+        <h2
+          id="order-sent-title"
+          tabIndex={-1}
+          ref={(heading) => heading?.focus()}
+          className="flex items-center gap-3 text-3xl font-semibold outline-none"
+        >
+          <CircleCheck className="size-8 shrink-0 text-rouge" aria-hidden="true" />
+          Merci{firstName ? `, ${firstName}` : ''}!
+        </h2>
+        <p className="text-lg leading-relaxed">Your order request has been sent to Agathe.</p>
+      </div>
+
+      {id ? (
+        <p className="self-start rounded-2xl bg-blush/50 px-5 py-3 text-lg">
+          Order number <strong className="font-semibold tracking-wide">{id}</strong>
+        </p>
+      ) : null}
+
+      <div className="flex flex-col gap-3 rounded-2xl border border-border px-5 py-4">
+        <h3 className="text-base font-semibold text-muted-foreground">What you asked for</h3>
+        {summary.length ? (
+          <ul className="flex flex-col gap-1.5 text-base leading-relaxed">
+            {summary.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        ) : null}
+        {order.notes ? <p className="whitespace-pre-line text-base leading-relaxed">Notes: {order.notes}</p> : null}
+        <p className="text-base">
+          Desired pickup: <strong className="font-semibold">{formatDay(order.pickupDate, true)}</strong>
+        </p>
+      </div>
+
+      <p className="text-base leading-relaxed">
+        Agathe will reply to <strong className="font-semibold">{order.email}</strong> within a day or two to confirm
+        your order, total and pickup time. Nothing is charged online. Haven&apos;t heard back? Check your spam folder,
+        or email{' '}
+        <a href={`mailto:${EMAIL}`} className="font-semibold underline underline-offset-4">
+          {EMAIL}
+        </a>
+        {id ? ` with your order number ${id}` : ''}.
+      </p>
+
+      <button
+        type="button"
+        onClick={onNewOrder}
+        className="inline-flex h-12 items-center justify-center self-start rounded-full border border-border px-6 text-base font-semibold hover:bg-muted"
+      >
+        Start a new order
+      </button>
+    </section>
+  )
+}
+
+// Shown when neither the save nor the email worked. Nothing is lost: the order stays on the page, and the
+// button opens the visitor's email app with the whole order written out to Agathe.
+function OrderFailed({ failure }: { failure: Omit<SentOrder, 'id'> }) {
+  return (
+    <div
+      role="alert"
+      className="flex flex-col gap-3 rounded-2xl border border-destructive/40 bg-destructive/10 px-4 py-4 text-base leading-relaxed"
+    >
+      <p className="flex items-center gap-2 text-lg font-semibold text-destructive">
+        <CircleAlert className="size-5 shrink-0" aria-hidden="true" />
+        Your order didn’t go through
+      </p>
+      <p>
+        Nothing was sent, but your order is still here. Tap below to email it to Agathe from your own email app; it’s
+        already written out for you. Or try sending again in a moment.
+      </p>
+      <a
+        href={orderEmailLink(failure)}
+        className="inline-flex h-12 items-center justify-center gap-2 self-start rounded-full bg-primary px-6 text-base font-semibold text-primary-foreground hover:opacity-90"
+      >
+        <Mail className="size-5" aria-hidden="true" />
+        Email my order to Agathe
+      </a>
+      <p className="text-sm text-muted-foreground">
+        If your email app doesn’t open, write to <span className="font-semibold text-foreground">{EMAIL}</span>, or
+        call or text{' '}
+        <a href={PHONE_HREF} className="font-semibold whitespace-nowrap text-foreground underline underline-offset-4">
+          {PHONE_DISPLAY}
+        </a>
+        .
+      </p>
+    </div>
   )
 }

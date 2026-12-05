@@ -1,13 +1,22 @@
 import path from 'node:path'
 import { CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib'
+import * as apigw from 'aws-cdk-lib/aws-apigatewayv2'
+import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers'
+import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations'
 import type * as acm from 'aws-cdk-lib/aws-certificatemanager'
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront'
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins'
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch'
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions'
 import * as cognito from 'aws-cdk-lib/aws-cognito'
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb'
 import * as iam from 'aws-cdk-lib/aws-iam'
+import * as lambda from 'aws-cdk-lib/aws-lambda'
+import * as logs from 'aws-cdk-lib/aws-logs'
 import * as route53 from 'aws-cdk-lib/aws-route53'
 import * as targets from 'aws-cdk-lib/aws-route53-targets'
 import * as s3 from 'aws-cdk-lib/aws-s3'
+import * as sns from 'aws-cdk-lib/aws-sns'
 import type { Construct } from 'constructs'
 
 type SiteStackProps = StackProps & {
@@ -16,6 +25,8 @@ type SiteStackProps = StackProps & {
 
 // Static site on S3 + CloudFront, plus a serverless admin: Cognito sign-in hands the browser temporary
 // AWS credentials that can only write the site content file and photo uploads.
+// Orders are saved through a small API (/api/* on the same domain) into DynamoDB before they are emailed,
+// and Agathe sees them in the admin. Alarms email the site owner when something goes wrong.
 export class SiteStack extends Stack {
   constructor(scope: Construct, id: string, props: SiteStackProps) {
     super(scope, id, props)
@@ -203,6 +214,120 @@ export class SiteStack extends Stack {
       roles: { authenticated: adminRole.roleArn },
     })
 
+    // ---- Orders ----
+
+    // Every order request, saved before it is emailed. Customer details live here and nowhere public.
+    // Items: pk "ORDER" + sk "<createdAt>#<order number>"; pk "DAILY" + sk "<date>" counts orders per day
+    // (counters expire after a week through `expiresAt`).
+    const ordersTable = new dynamodb.TableV2(this, 'Orders', {
+      partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
+      timeToLiveAttribute: 'expiresAt',
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      deletionProtection: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+    })
+
+    const ordersLogs = new logs.LogGroup(this, 'OrdersFunctionLogs', {
+      retention: logs.RetentionDays.THREE_MONTHS,
+      removalPolicy: RemovalPolicy.DESTROY,
+    })
+
+    const ordersFunction = new lambda.Function(this, 'OrdersFunction', {
+      description: 'French Touch Bakery order API: saves orders and serves them to the admin',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      handler: 'index.handler',
+      code: lambda.Code.fromAsset(path.join(__dirname, '../functions/orders')),
+      memorySize: 256,
+      timeout: Duration.seconds(10),
+      logGroup: ordersLogs,
+      environment: { TABLE_NAME: ordersTable.tableName, DAILY_LIMIT: '60' },
+    })
+    ordersFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:Query'],
+        resources: [ordersTable.tableArn],
+      }),
+    )
+
+    // Throttled for the whole API: plenty for a home bakery, and a cap on how fast anything can hammer it.
+    const ordersApi = new apigw.HttpApi(this, 'OrdersApi', { description: 'French Touch Bakery orders', createDefaultStage: false })
+    new apigw.HttpStage(this, 'OrdersApiStage', {
+      httpApi: ordersApi,
+      stageName: '$default',
+      autoDeploy: true,
+      throttle: { rateLimit: 2, burstLimit: 10 },
+    })
+    const ordersIntegration = new HttpLambdaIntegration('OrdersIntegration', ordersFunction)
+    // Admin routes need a signed-in admin's Cognito access token; API Gateway checks it before the function runs.
+    const adminAuthorizer = new HttpJwtAuthorizer('AdminJwt', `https://cognito-idp.${this.region}.amazonaws.com/${userPool.userPoolId}`, {
+      jwtAudience: [client.userPoolClientId],
+    })
+    for (const routePath of ['/api/orders', '/api/orders/email-status']) {
+      ordersApi.addRoutes({ path: routePath, methods: [apigw.HttpMethod.POST], integration: ordersIntegration })
+    }
+    for (const routePath of ['/api/admin/orders', '/api/admin/orders/status']) {
+      ordersApi.addRoutes({
+        path: routePath,
+        methods: [apigw.HttpMethod.POST],
+        integration: ordersIntegration,
+        authorizer: adminAuthorizer,
+      })
+    }
+
+    // Served from the site's own domain, so the browser needs no CORS and the CSP's 'self' covers it.
+    distribution.addBehavior(
+      '/api/*',
+      new origins.HttpOrigin(`${ordersApi.apiId}.execute-api.${this.region}.amazonaws.com`),
+      {
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+        responseHeadersPolicy: securityHeaders,
+      },
+    )
+
+    // Alarms email whoever is subscribed to this topic (scripts/subscribe-alerts.sh). The address is
+    // added outside CDK so it never ends up in this public repo.
+    const alerts = new sns.Topic(this, 'OrderAlerts', { displayName: 'French Touch Bakery alerts' })
+    const alarmOn = (id: string, metric: cloudwatch.IMetric, description: string) => {
+      const alarm = new cloudwatch.Alarm(this, id, {
+        alarmDescription: description,
+        metric,
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      })
+      alarm.addAlarmAction(new cwActions.SnsAction(alerts))
+    }
+    const logEventMetric = (id: string, event: string) =>
+      new logs.MetricFilter(this, id, {
+        logGroup: ordersLogs,
+        filterPattern: logs.FilterPattern.stringValue('$.event', '=', event),
+        metricNamespace: 'FrenchTouchBakery',
+        metricName: id,
+        metricValue: '1',
+      }).metric({ statistic: 'Sum', period: Duration.minutes(5) })
+
+    alarmOn(
+      'OrdersFunctionErrorsAlarm',
+      ordersFunction.metricErrors({ statistic: 'Sum', period: Duration.minutes(5) }),
+      'The order API failed. Orders may not be saving: check the OrdersFunction logs. The order email still goes out from the browser.',
+    )
+    alarmOn(
+      'OrderEmailFailedAlarm',
+      logEventMetric('OrderEmailFailed', 'email_failed'),
+      'An order was saved but its Web3Forms email to Agathe did not send. It is in the admin Orders tab; let her know.',
+    )
+    alarmOn(
+      'OrderDailyLimitAlarm',
+      logEventMetric('OrderDailyLimit', 'daily_limit'),
+      'The daily order limit was reached, so further orders today are being turned away. Likely spam: check the admin Orders tab.',
+    )
+
     // scripts/deploy.sh reads these into lib/aws-config.json.
     new CfnOutput(this, 'Region', { value: this.region })
     new CfnOutput(this, 'SiteUrl', { value: siteUrl })
@@ -212,5 +337,7 @@ export class SiteStack extends Stack {
     new CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId })
     new CfnOutput(this, 'UserPoolClientId', { value: client.userPoolClientId })
     new CfnOutput(this, 'IdentityPoolId', { value: identityPool.ref })
+    new CfnOutput(this, 'OrdersTableName', { value: ordersTable.tableName })
+    new CfnOutput(this, 'AlertTopicArn', { value: alerts.topicArn })
   }
 }

@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react'
 import Link from 'next/link'
-import { CalendarDays, ExternalLink, ImageIcon, LogOut, UtensilsCrossed } from 'lucide-react'
+import { CalendarDays, ExternalLink, ImageIcon, LogOut, ReceiptText, UtensilsCrossed } from 'lucide-react'
 import { confirmResetPassword, confirmSignIn, getCurrentUser, resetPassword, signIn, signOut } from 'aws-amplify/auth'
 import { Logo } from '@/components/bakery/logo'
 import { useSiteData } from '@/components/site-data-provider'
@@ -14,9 +14,11 @@ import { EventsEditor } from './events-editor'
 import { Field } from './fields'
 import { GalleryEditor } from './gallery-editor'
 import { MenuEditor } from './menu-editor'
+import { newOrderCount, OrdersPanel, useOrders } from './orders'
 import { useAutoSave, type SaveState } from './use-auto-save'
 
 const TABS = [
+  { key: 'orders', label: 'Orders', icon: ReceiptText },
   { key: 'menu', label: 'Menu', icon: UtensilsCrossed },
   { key: 'events', label: 'Events', icon: CalendarDays },
   { key: 'gallery', label: 'Gallery', icon: ImageIcon },
@@ -46,8 +48,10 @@ export function AdminPortal() {
 }
 
 function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
-  const [tab, setTab] = useState<TabKey>('menu')
+  const [tab, setTab] = useState<TabKey>('orders')
   const { status } = useSiteData()
+  const orders = useOrders()
+  const newOrders = newOrderCount(orders.orders)
   const { state: saveState, retry } = useAutoSave(status === 'ready')
 
   async function handleSignOut() {
@@ -83,7 +87,7 @@ function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
           </div>
         </div>
         <nav aria-label="Admin sections" className="mx-auto max-w-5xl px-4 md:px-6">
-          <ul className="flex gap-1">
+          <ul className="flex gap-1 overflow-x-auto">
             {TABS.map(({ key, label, icon: Icon }) => (
               <li key={key}>
                 <button
@@ -99,6 +103,12 @@ function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
                 >
                   <Icon className="size-4" aria-hidden="true" />
                   {label}
+                  {key === 'orders' && newOrders ? (
+                    <span className="rounded-full bg-rouge px-2 py-0.5 text-sm font-semibold text-primary">
+                      {newOrders}
+                      <span className="sr-only"> new</span>
+                    </span>
+                  ) : null}
                 </button>
               </li>
             ))}
@@ -107,14 +117,15 @@ function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
       </header>
 
       <div className="mx-auto max-w-5xl px-4 py-8 md:px-6 md:py-10">
-        {status === 'loading' ? <p className="text-lg text-muted-foreground">Loading your content…</p> : null}
-        {status === 'error' ? (
+        {tab === 'orders' ? <OrdersPanel state={orders} /> : null}
+        {tab !== 'orders' && status === 'loading' ? <p className="text-lg text-muted-foreground">Loading your content…</p> : null}
+        {tab !== 'orders' && status === 'error' ? (
           <p role="alert" className="rounded-2xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-base leading-relaxed">
             Your content couldn’t be loaded, so editing is paused to keep it safe. Check your internet connection and
             reload the page.
           </p>
         ) : null}
-        {status === 'ready' ? (
+        {tab !== 'orders' && status === 'ready' ? (
           <>
             <p className="mb-8 text-base text-muted-foreground">
               Changes save automatically and show on the website right away.
@@ -150,7 +161,7 @@ function SaveIndicator({ state, onRetry }: { state: SaveState; onRetry: () => vo
 type SignInMode = 'signIn' | 'newPassword' | 'forgot' | 'reset'
 
 const SIGN_IN_COPY: Record<SignInMode, { intro: string; submit: string }> = {
-  signIn: { intro: 'Sign in to update your menu, events and gallery.', submit: 'Sign in' },
+  signIn: { intro: 'Sign in to see your orders and update your menu, events and gallery.', submit: 'Sign in' },
   newPassword: { intro: 'Welcome! Choose your own password to finish signing in.', submit: 'Save password' },
   forgot: { intro: 'Enter your email and we’ll send you a code to reset your password.', submit: 'Email me a code' },
   reset: { intro: 'Check your email for a code, then choose a new password.', submit: 'Reset password' },

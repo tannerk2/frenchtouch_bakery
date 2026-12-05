@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 OUTPUTS=infra/cdk-outputs.json
 
 if [ "${SKIP_INFRA:-}" != "1" ]; then
+  echo "==> Testing the order API"
+  (cd infra && pnpm test)
   echo "==> Deploying infrastructure"
   (cd infra && pnpm exec cdk deploy --all --outputs-file cdk-outputs.json)
 fi

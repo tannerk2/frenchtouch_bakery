@@ -8,12 +8,14 @@ export default function nextConfig(phase) {
   if (phase === PHASE_DEVELOPMENT_SERVER) {
     return {
       images: { unoptimized: true },
-      // Menu, events and gallery content lives in the deployed content bucket, so proxy it in development.
+      // Menu, events and gallery content lives in the deployed content bucket, and the order API behind the
+      // live site, so proxy both in development. Orders sent from a dev server are real orders.
       async rewrites() {
         if (!siteUrl) return []
         return [
           { source: '/data/:path*', destination: `${siteUrl}/data/:path*` },
           { source: '/uploads/:path*', destination: `${siteUrl}/uploads/:path*` },
+          { source: '/api/:path*', destination: `${siteUrl}/api/:path*` },
         ]
       },
     }
